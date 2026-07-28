@@ -1,53 +1,69 @@
-# AI-Powered Resume Screening Tool
+# AI-Powered Resume Screening Platform
 
-A screening tool that ranks resumes against a job description using TF-IDF vectorization and cosine similarity, so recruiters can shortlist candidates from a large pool of applications instead of reading each one by hand.
+A RAG-based screening tool that ranks resumes against a job description using vector
+similarity search plus GPT semantic scoring, with skill-gap analysis and explainable
+match scores, so recruiters can shortlist candidates from a large pool of applications
+instead of reading each one by hand.
 
 ## Stack
 
-- **Scoring engine:** Python, scikit-learn (`TfidfVectorizer`, cosine similarity)
-- **API layer:** Node.js, Express, MySQL (mysql2), Multer, pdf-parse
-- **Frontend:** React, React Router
+- **Backend:** Python, FastAPI, SQLAlchemy, PostgreSQL
+- **RAG pipeline:** LangChain, OpenAI API (embeddings + GPT structured scoring), Pinecone
+- **Frontend:** React, TypeScript, Vite
 
 ## Architecture
 
 ```
-frontend/   React UI — create a job posting, upload resumes, view ranked results
-backend/    Express API — persists jobs/resumes in MySQL, extracts resume text,
-            spawns the Python scorer as a subprocess for each batch of uploads
-python/     Standalone TF-IDF + cosine similarity scorer, callable as a CLI
-            (reads a JSON job/resume payload on stdin, writes ranked JSON to stdout)
+backend/    FastAPI app. Parses uploaded resumes, embeds them with OpenAI embeddings,
+            upserts into Pinecone (via LangChain), retrieves cosine similarity against
+            the job description, then runs a GPT structured-output call for semantic
+            scoring, rationale, and skill-gap analysis. Job/resume records and computed
+            scores are persisted in PostgreSQL.
+frontend/   React + TypeScript UI — create a job posting, bulk-upload resumes, and
+            review ranked candidates with an explainability breakdown per match.
 ```
 
-The Node service layer stays framework-agnostic about the ML step: it hands the job description and extracted resume text to `python/scorer.py` over stdin/stdout and persists the returned score and top matching terms per resume.
+### Scoring pipeline
+
+For each uploaded resume:
+
+1. Parse text from the uploaded `.pdf` (via `pypdf`) or `.txt` file.
+2. Embed the resume with `OpenAIEmbeddings` and upsert it into Pinecone through
+   `langchain_pinecone.PineconeVectorStore`, tagged with the job id.
+3. Query Pinecone for cosine similarity between the job description and every
+   resume upserted for that job.
+4. Call `ChatOpenAI` (via LangChain, structured output) once per resume to get a
+   0-100 semantic fit score, a one-to-two sentence rationale, and lists of
+   matched vs. missing skills relative to the job description.
+5. Combine both signals into a final weighted match score
+   (`VECTOR_SCORE_WEIGHT * vector_similarity + SEMANTIC_SCORE_WEIGHT * (semantic_score / 100)`,
+   configurable via env vars).
 
 ## Features
 
-- TF-IDF + cosine similarity ranking of resumes against a job description, with the top shared terms surfaced per candidate for explainability
-- Upload multiple `.txt` or `.pdf` resumes at once; text is extracted server-side and persisted alongside the computed match score
-- MySQL-backed job postings and resumes, with results sorted by match score
-- React UI for creating job postings, uploading resumes, and reviewing ranked candidates
+- Bulk resume upload (`.pdf` / `.txt`), ranked by weighted match score
+- Vector similarity search over a Pinecone index, namespaced per job
+- GPT-based semantic scoring with an explainable rationale per candidate
+- Skill-gap analysis: matched vs. missing skills relative to the job description
 
 ## Getting started
 
-### 1. Python scorer
-
-```bash
-cd python
-python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 2. Database + backend
+### 1. Backend (FastAPI)
 
 ```bash
 cd backend
-cp .env.example .env    # fill in DB credentials and PYTHON_BIN (path to the venv's python3)
-npm install
-npm run migrate          # creates the database and applies db/schema.sql
-npm run dev
+python3 -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env    # fill in DATABASE_URL, OPENAI_API_KEY, PINECONE_API_KEY
+python -m app.db.init_db   # creates tables in Postgres
+uvicorn app.main:app --reload
 ```
 
-### 3. Frontend
+Requires a running PostgreSQL instance (`DATABASE_URL` in `.env`) and a Pinecone
+account (the serverless index is created automatically on first run if it doesn't
+already exist).
+
+### 2. Frontend
 
 ```bash
 cd frontend
@@ -56,9 +72,21 @@ npm install
 npm run dev
 ```
 
+### Running the tests
+
+```bash
+cd backend
+source venv/bin/activate
+pip install -r requirements-dev.txt
+pytest
+```
+
+Tests run against SQLite with the OpenAI/Pinecone calls mocked, so they don't require
+real API keys or a running Postgres/Pinecone instance.
+
 ## API overview
 
 | Area    | Endpoints |
 |---------|-----------|
 | Jobs    | `POST /api/jobs`, `GET /api/jobs`, `GET /api/jobs/:id`, `DELETE /api/jobs/:id` |
-| Resumes | `POST /api/jobs/:jobId/resumes` (multipart upload, triggers scoring), `GET /api/jobs/:jobId/resumes` (ranked results), `GET /api/resumes/:id` |
+| Resumes | `POST /api/jobs/:jobId/resumes` (multipart upload, triggers RAG scoring), `GET /api/jobs/:jobId/resumes` (ranked results), `GET /api/resumes/:id` |

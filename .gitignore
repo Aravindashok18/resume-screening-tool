@@ -6,5 +6,7 @@ build/
 venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+*.db
 *.log
 .DS_Store
